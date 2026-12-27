@@ -2,6 +2,7 @@
 #include "esphome/core/application.h"
 #include "esphome/core/log.h"
 #include <algorithm>
+#include <array>
 #include <iterator>
 
 namespace esphome::st25r {
@@ -10,6 +11,43 @@ ESPHOME_LOG_TAG(TAG, "st25r");
 
 // ISO14443A SEL command for each cascade level
 static constexpr uint8_t SEL_CMDS[] = {0x93, 0x95, 0x97};
+
+// NFC Forum Type 2 tag memory
+static constexpr uint8_t TYPE_2_SAK = 0x00;
+static constexpr uint8_t TYPE_2_CC_PAGE = 3;
+static constexpr uint8_t TYPE_2_CC_MAGIC = 0xE1;
+static constexpr uint16_t TYPE_2_MAX_DATA_SIZE =
+    (256 - nfc::MIFARE_ULTRALIGHT_DATA_START_PAGE) * nfc::MIFARE_ULTRALIGHT_PAGE_SIZE;  // READ has an 8-bit page number
+static constexpr uint32_t TYPE_2_READ_TIMEOUT_MS = 20;
+static constexpr uint8_t TLV_NULL = 0x00;
+static constexpr uint8_t TLV_NDEF = 0x03;
+static constexpr uint8_t TLV_TERMINATOR = 0xFE;
+
+// Finds the NDEF message in the first bytes of the data area; the message itself may continue past them
+static bool find_ndef_tlv(std::span<const uint8_t> data, uint16_t &start, uint16_t &length) {
+  size_t pos = 0;
+  while (pos < data.size()) {
+    const uint8_t type = data[pos++];
+    if (type == TLV_NULL)
+      continue;
+    if (type == TLV_TERMINATOR || pos >= data.size())
+      return false;
+    uint16_t len = data[pos++];
+    if (len == 0xFF) {  // Two more bytes hold the length
+      if (pos + 2 > data.size())
+        return false;
+      len = encode_uint16(data[pos], data[pos + 1]);
+      pos += 2;
+    }
+    if (type == TLV_NDEF) {
+      start = pos;
+      length = len;
+      return true;
+    }
+    pos += len;
+  }
+  return false;
+}
 
 // RFAL NFC-A 106 kbps register profile, as {register, value} pairs in write order
 static const uint8_t NFCA_PROFILE_RX[][2] PROGMEM = {
@@ -68,6 +106,7 @@ void ST25R::update() {
   // answers the WUPA; a tag left on the reader is found again without needing a HLTA first.
   this->write_register(ST25R_REG_OP_CONTROL, 0xC8);  // en=1, rx_en=1, tx_en=1
   this->tag_found_this_scan_ = false;
+  this->scan_is_type_2_ = false;
   this->state_ = STATE_FIELD_ON;
   this->last_state_change_ = App.get_loop_component_start_time();
 }
@@ -261,11 +300,88 @@ void ST25R::process_state_() {
       char uid_buf[nfc::FORMAT_UID_BUFFER_SIZE];
       ESP_LOGV(TAG, "Tag selected: %s (SAK=0x%02X)", nfc::format_uid_to(uid_buf, this->scan_uid_), sak);
 #endif
+      this->scan_is_type_2_ = sak == TYPE_2_SAK;
+      if (this->scan_is_type_2_ && !this->is_current_tag_()) {
+        this->state_ = STATE_READ_NDEF;
+        break;
+      }
       this->tag_found_this_scan_ = true;
       this->finish_scan_();
       break;
     }
+
+    case STATE_READ_NDEF: {
+      // One READ per pass, so a large tag does not block the main loop
+      if (this->read_ndef_step_())
+        break;
+      this->tag_found_this_scan_ = this->transfers_ok_;
+      this->finish_scan_();
+      break;
+    }
   }
+}
+
+bool ST25R::read_pages_(uint8_t page, std::span<uint8_t, TYPE_2_READ_SIZE> data) {
+  const uint8_t cmd[] = {nfc::MIFARE_CMD_READ, page};
+  uint8_t resp[TYPE_2_READ_SIZE + 2];  // The chip leaves the CRC in the FIFO
+  uint8_t resp_len = 0;
+  if (!this->transceive_ex_(cmd, sizeof(cmd), resp, sizeof(resp), resp_len, TYPE_2_READ_TIMEOUT_MS) ||
+      resp_len != sizeof(resp) || crc16(resp, TYPE_2_READ_SIZE, 0x6363, 0x8408) != encode_uint16(resp[17], resp[16])) {
+    ESP_LOGW(TAG, "Reading page %u failed", page);
+    return false;
+  }
+  std::copy_n(resp, TYPE_2_READ_SIZE, data.begin());
+  return true;
+}
+
+bool ST25R::start_ndef_read_() {
+  // The capability container and the first 12 bytes of the data area
+  std::array<uint8_t, TYPE_2_READ_SIZE> pages;
+  if (!this->read_pages_(TYPE_2_CC_PAGE, pages))
+    return false;
+  const auto data = std::span<const uint8_t>(pages).subspan(nfc::MIFARE_ULTRALIGHT_PAGE_SIZE);
+  uint16_t length;
+  if (pages[0] != TYPE_2_CC_MAGIC || !find_ndef_tlv(data, this->ndef_start_, length) || length == 0) {
+    ESP_LOGD(TAG, "No NDEF message on tag");
+    return false;
+  }
+  const uint32_t end = static_cast<uint32_t>(this->ndef_start_) + length;
+  if (end > std::min<uint32_t>(pages[2] * 8U, TYPE_2_MAX_DATA_SIZE)) {
+    ESP_LOGW(TAG, "NDEF message of %u bytes does not fit the tag", length);
+    return false;
+  }
+  this->ndef_end_ = end;
+  this->ndef_read_ = std::min<size_t>(data.size(), end);
+  this->ndef_data_ = std::make_unique<uint8_t[]>(end);
+  std::copy_n(data.begin(), this->ndef_read_, this->ndef_data_.get());
+  return true;
+}
+
+bool ST25R::read_ndef_step_() {
+  if (this->ndef_data_ == nullptr) {
+    if (!this->start_ndef_read_())
+      return false;
+  } else {
+    std::array<uint8_t, TYPE_2_READ_SIZE> pages;
+    const uint8_t page = nfc::MIFARE_ULTRALIGHT_DATA_START_PAGE + this->ndef_read_ / nfc::MIFARE_ULTRALIGHT_PAGE_SIZE;
+    if (!this->read_pages_(page, pages))
+      return false;
+    const size_t count = std::min<size_t>(pages.size(), this->ndef_end_ - this->ndef_read_);
+    std::copy_n(pages.begin(), count, this->ndef_data_.get() + this->ndef_read_);
+    this->ndef_read_ += count;
+  }
+  if (this->ndef_read_ < this->ndef_end_)
+    return true;
+  this->scan_ndef_ = make_unique<nfc::NdefMessage>(
+      std::span<const uint8_t>(this->ndef_data_.get() + this->ndef_start_, this->ndef_end_ - this->ndef_start_));
+  return false;
+}
+
+bool ST25R::is_current_tag_() const {
+  if (this->current_tag_ == nullptr)
+    return false;
+  const auto &uid = this->current_tag_->get_uid();
+  return std::equal(uid.begin(), uid.end(), this->scan_uid_.begin(), this->scan_uid_.end());
 }
 
 void ST25R::finish_scan_() {
@@ -273,15 +389,14 @@ void ST25R::finish_scan_() {
   this->state_ = STATE_IDLE;
   this->irq_status_ = 0;
   this->status_comm_result(this->transfers_ok_);
+  this->ndef_data_.reset();
   this->finalize_scan_();
   this->disable_loop();
 }
 
 void ST25R::finalize_scan_() {
   if (this->current_tag_ != nullptr) {
-    const auto &uid = this->current_tag_->get_uid();
-    if (this->tag_found_this_scan_ && uid.size() == this->scan_uid_.size() &&
-        std::equal(uid.begin(), uid.end(), this->scan_uid_.begin())) {
+    if (this->tag_found_this_scan_ && this->is_current_tag_()) {
       this->miss_count_ = 0;
       return;
     }
@@ -293,7 +408,11 @@ void ST25R::finalize_scan_() {
   if (!this->tag_found_this_scan_)
     return;
 
-  this->current_tag_ = make_unique<nfc::NfcTag>(this->scan_uid_);
+  if (this->scan_is_type_2_) {
+    this->current_tag_ = make_unique<nfc::NfcTag>(this->scan_uid_, nfc::NFC_FORUM_TYPE_2, std::move(this->scan_ndef_));
+  } else {
+    this->current_tag_ = make_unique<nfc::NfcTag>(this->scan_uid_);
+  }
   this->miss_count_ = 0;
   char uid_buf[nfc::FORMAT_UID_BUFFER_SIZE];
   nfc::format_uid_to(uid_buf, this->scan_uid_);

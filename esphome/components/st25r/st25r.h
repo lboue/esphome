@@ -6,6 +6,7 @@
 #include "esphome/components/nfc/nfc.h"
 #include "esphome/components/nfc/nfc_tag.h"
 #include <memory>
+#include <span>
 #include <string>
 
 namespace esphome::st25r {
@@ -75,6 +76,7 @@ class ST25R : public PollingComponent, public nfc::Nfcc {
     STATE_FIELD_ON,
     STATE_WUPA,
     STATE_ANTICOL,
+    STATE_READ_NDEF,
   };
 
   /// @param io_conf2 IO_CONF2 bits the transport needs
@@ -95,6 +97,8 @@ class ST25R : public PollingComponent, public nfc::Nfcc {
   }
 
  protected:
+  static constexpr size_t TYPE_2_READ_SIZE = 16;
+
   virtual uint8_t read_register(uint8_t reg) = 0;
   virtual void write_register(uint8_t reg, uint8_t value) = 0;
   virtual void write_command(uint8_t command) = 0;
@@ -117,6 +121,13 @@ class ST25R : public PollingComponent, public nfc::Nfcc {
   void send_anticol_frame_();
   bool transceive_ex_(const uint8_t *data, size_t len, uint8_t *resp, uint8_t resp_cap, uint8_t &resp_len,
                       uint32_t timeout_ms);
+  /// Reads four pages of a Type 2 tag, checking the CRC
+  bool read_pages_(uint8_t page, std::span<uint8_t, TYPE_2_READ_SIZE> data);
+  /// Sends one READ of the NDEF message; returns false once there is nothing more to read.
+  /// Leaves `scan_ndef_` empty when the tag holds no readable message.
+  bool read_ndef_step_();
+  bool start_ndef_read_();
+  bool is_current_tag_() const;
   void process_state_();
   void finish_scan_();
   void finalize_scan_();
@@ -136,8 +147,13 @@ class ST25R : public PollingComponent, public nfc::Nfcc {
   static constexpr uint8_t IRQ_COL = 0x04;
 
   std::unique_ptr<nfc::NfcTag> current_tag_;
+  std::unique_ptr<nfc::NdefMessage> scan_ndef_;
+  std::unique_ptr<uint8_t[]> ndef_data_;  // Tag memory from page 4 to the end of the message, during a read
   nfc::NfcTagUid scan_uid_;
   uint32_t last_state_change_{0};
+  uint16_t ndef_start_{0};
+  uint16_t ndef_end_{0};
+  uint16_t ndef_read_{0};
   State state_{STATE_IDLE};
   uint8_t io_conf2_;
   uint8_t rf_power_{15};
@@ -145,6 +161,7 @@ class ST25R : public PollingComponent, public nfc::Nfcc {
   uint8_t irq_status_{0};
   uint8_t cascade_level_{0};
   bool tag_found_this_scan_{false};
+  bool scan_is_type_2_{false};
   bool transfers_ok_{true};
   volatile bool irq_fired_{false};
 

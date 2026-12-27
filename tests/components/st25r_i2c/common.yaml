@@ -6,6 +6,13 @@ st25r_i2c:
       - logger.log:
           format: "Tag %s (%s)"
           args: [x.c_str(), tag.get_tag_type().c_str()]
+      - if:
+          condition:
+            lambda: return tag.has_ndef_message();
+          then:
+            - logger.log:
+                format: "NDEF %s"
+                args: ["tag.get_ndef_message()->get_records()[0]->get_payload().c_str()"]
   on_tag_removed:
     then:
       - logger.log:
