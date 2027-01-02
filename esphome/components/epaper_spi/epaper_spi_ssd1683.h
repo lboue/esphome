@@ -3,6 +3,10 @@
 #include "epaper_spi_mono.h"
 
 namespace esphome::epaper_spi {
+
+// Time given to a refresh when no busy pin tells when it ends
+static constexpr uint16_t REFRESH_WITHOUT_BUSY_MS = 4000;
+
 /**
  * A class for Solomon SSD1683 epaper displays.
  */
@@ -14,6 +18,8 @@ class EPaperSSD1683 : public EPaperMono {
 
  protected:
   void refresh_screen(bool partial) override;
+  // Sends the command that starts the refresh. Without a busy pin, holds back the deep sleep that would cut it short.
+  void start_refresh_();
   void deep_sleep() override;
   void set_window() override;
   bool transfer_data() override;

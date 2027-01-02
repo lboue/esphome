@@ -16,7 +16,13 @@ void EPaperSSD1683::refresh_screen(bool partial) {
   // Fast update flashes less and draws sooner but is in busy state for the same amount of time
   // Manufacturer recommends not using fast update all the time, TODO expose this to the user
   this->cmd_data(0x22, {partial ? (uint8_t) 0xFC : (uint8_t) 0xF7});
+  this->start_refresh_();
+}
+
+void EPaperSSD1683::start_refresh_() {
   this->command(0x20);
+  if (this->busy_pin_ == nullptr)
+    this->next_delay_ = REFRESH_WITHOUT_BUSY_MS;
 }
 
 // Puts the display into deep sleep mode 1, only way to get out is to reset the display

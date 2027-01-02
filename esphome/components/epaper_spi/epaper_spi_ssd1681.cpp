@@ -58,7 +58,7 @@ void EPaperSSD1681::refresh_screen(bool partial) {
   this->cmd_data(0x21, {partial ? (uint8_t) 0x00 : (uint8_t) 0x40, (uint8_t) 0x00});
   // Both end with analog and OSC off before the panel goes to sleep
   this->cmd_data(0x22, {partial ? (uint8_t) 0xFF : (uint8_t) 0xF7});
-  this->command(0x20);
+  this->start_refresh_();
 }
 
 }  // namespace esphome::epaper_spi
